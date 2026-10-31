@@ -42,15 +42,18 @@ type Nodes struct {
 	URL      string `json:"URL"`
 	PingTime time.Duration
 	info     map[string]interface{} // local_stats, nil if the node didn't answer
+	payouts  map[string]float64     // current_payouts, nil if not fetched or the node didn't answer
 }
 
 var Selected SelectedNode
 
-func GetSelectedNode() {
-	selector()
+// GetSelectedNode picks a P2Pool node, preferring the network where address
+// has a pending payout. An empty address (no wallet yet) skips that check.
+func GetSelectedNode(address string) {
+	selector(address)
 }
 
-func selector() {
+func selector(address string) {
 	_, err := GetNodeInformation("http://127.0.0.1:9171/")
 	if err == nil {
 		logging.Infof("Selected local p2pool node\n")
@@ -81,15 +84,13 @@ func selector() {
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
-				if info, err := GetNodeInformation(NodeList[i].URL); err == nil {
-					NodeList[i].info = info
-				}
+				NodeList[i].info, NodeList[i].payouts = fetchNode(NodeList[i].URL, address)
 			}(i)
 		}
 		err = PingNodes(NodeList)
 		wg.Wait()
 
-		if sel, ok := pick(NodeList, err); ok {
+		if sel, ok := pick(NodeList, address, err); ok {
 			Selected = sel
 		} else {
 			useFallbackNode()
@@ -97,10 +98,33 @@ func selector() {
 	}
 }
 
-// pick chooses a node from fetched and pinged nodes: the lowest ping that
-// passes the fee and miner checks, then a random responsive node. pingErr
-// means no node could be pinged. It returns false when no node is usable.
-func pick(NodeList []Nodes, pingErr error) (SelectedNode, bool) {
+// pick chooses a node from fetched and pinged nodes: only nodes on the network
+// that owes address a payout, if any, then lowest ping that passes the fee and
+// miner checks, then a random responsive node. pingErr means no node could be
+// pinged. It returns false when no node is usable.
+func pick(NodeList []Nodes, address string, pingErr error) (SelectedNode, bool) {
+	NodeList, unsyncedHolders := candidates(NodeList, address)
+	if len(NodeList) == 0 {
+		logging.Warnf("No synced p2pool node found, using fallback node\n")
+		return SelectedNode{}, false
+	}
+	if address != "" {
+		holders := []string{}
+		for _, n := range NodeList {
+			if payoutFor(n.payouts, address) > 0 {
+				holders = append(holders, n.Hostname)
+			}
+		}
+		switch {
+		case len(holders) > 0:
+			logging.Infof("Pending payout found on %v, staying on that P2Pool network\n", holders)
+		case len(unsyncedHolders) > 0:
+			logging.Warnf("Pending payout found only on nodes still syncing %v, picking from the other nodes\n", unsyncedHolders)
+		default:
+			logging.Infof("No pending P2Pool payout found, any network will do\n")
+		}
+	}
+
 	selected := func(n Nodes) SelectedNode {
 		return SelectedNode{P2PoolStratum: n.Stratum, P2PoolURL: n.URL}
 	}
