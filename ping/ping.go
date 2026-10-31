@@ -47,6 +47,11 @@ type Nodes struct {
 
 var Selected SelectedNode
 
+// NodeListURL is the list of public P2Pool nodes. It may list nodes of more
+// than one P2Pool network; releases before the payout check read
+// p2pool_nodes.json, which only lists legacy nodes.
+var NodeListURL = "https://raw.githubusercontent.com/vertcoin-project/one-click-miner-vnext/master/p2pool_nodes_v2.json"
+
 // GetSelectedNode picks a P2Pool node, preferring the network where address
 // has a pending payout. An empty address (no wallet yet) skips that check.
 func GetSelectedNode(address string) {
@@ -65,7 +70,7 @@ func selector(address string) {
 		logging.Infof("No local node detected, selecting other public nodes\n")
 
 		NodeList := []Nodes{}
-		err = util.GetJson("https://raw.githubusercontent.com/vertcoin-project/one-click-miner-vnext/master/p2pool_nodes.json", &NodeList)
+		err = util.GetJson(NodeListURL, &NodeList)
 
 		// If the node list can't be fetched, fall back to a known node instead of
 		// picking from an empty list.

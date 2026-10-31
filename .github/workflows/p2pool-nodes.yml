@@ -1,5 +1,7 @@
 # Scans the P2Pool network with KforG/p2pool-scanner-go and opens one pull
-# request proposing changes to p2pool_nodes.json, the node list OCM picks from.
+# request proposing changes to the node lists OCM picks from:
+# p2pool_nodes.json, read by releases without the payout check, and
+# p2pool_nodes_v2.json, read by releases with it.
 #
 # The scanner is outside code, so it runs in its own job without write
 # access. Only its node list reaches the job that can open pull requests, and
@@ -135,7 +137,8 @@ jobs:
 
       # A listed node stays if the scan found it, or if it still answers
       # directly, so a scan cut short can't drop nodes that are up. A scanned
-      # node that isn't listed is added under its IP.
+      # node that isn't listed is added under its IP. A listed node that now
+      # runs p2pool-go leaves p2pool_nodes.json and stays in p2pool_nodes_v2.json.
       - name: Work out the list changes
         id: report
         run: |
@@ -146,7 +149,7 @@ jobs:
 
           addr='^[0-9]{1,3}([.][0-9]{1,3}){3}:[0-9]{1,5}$'
           jq -r --arg re "$addr" '.[].ip | select(test($re))' "$scan" | sort -u > "$work/ips"
-          : > "$work/keep"; : > "$work/removed"; : > "$work/matched"
+          : > "$work/keep"; : > "$work/removed"; : > "$work/matched"; : > "$work/moved"
 
           while IFS=$'\t' read -r hostname stratum url; do
             hostport=$(sed -E 's#^https?://([^/]+).*#\1#' <<< "$url")
@@ -165,13 +168,18 @@ jobs:
                 echo "$ip:$port" >> "$work/matched"
               fi
             done
-            if ! $found; then
-              if curl -fsS --max-time 10 "${url%/}/local_stats" -o "$work/probe" 2> "$work/probe-err" \
-                  && jq -e 'type == "object"' "$work/probe" > /dev/null 2>&1; then
-                found=true
-              fi
+            # Ask every listed node which network it runs. A p2pool-go node says
+            # "network": "p2pool-go"; legacy nodes report none. Releases without
+            # the payout check read this list, so it must stay legacy-only.
+            answered=false
+            : > "$work/probe-err"
+            if curl -fsS --max-time 10 "${url%/}/local_stats" -o "$work/probe" 2> "$work/probe-err" \
+                && jq -e 'type == "object"' "$work/probe" > /dev/null 2>&1; then
+              answered=true
             fi
-            if $found; then
+            if $answered && [ "$(jq -r '.network // ""' "$work/probe")" = p2pool-go ]; then
+              printf '%s\t%s\n' "$hostname" "$url" >> "$work/moved"
+            elif $found || $answered; then
               printf '%s\t%s\t%s\n' "$hostname" "$stratum" "$url" >> "$work/keep"
             else
               why=$(tr -d '\r\n|`' < "$work/probe-err" | cut -c1-150)
@@ -189,23 +197,45 @@ jobs:
             exit 1
           fi
 
-          # The same hand-aligned layout as the file has today
+          # The same hand-aligned layout as the files have today, from a JSON array
+          layout() {
+            jq -r '. as $l
+                | "[",
+                  (range($l | length) as $i | $l[$i]
+                    | "\t{\n\t\t\"Hostname\": \(.Hostname | tojson),\n\t\t\"Stratum\":  \(.Stratum | tojson),\n\t\t\"URL\":      \(.URL | tojson)\n\t}"
+                      + (if $i < ($l | length) - 1 then "," else "" end)),
+                  "]"'
+          }
+
           {
             cat "$work/keep"
             jq -r '[(.ip | split(":")[0]), "stratum+tcp://\(.ip)", "http://\(.ip)/"] | @tsv' "$work/added"
-          } | jq -Rrn '[inputs | split("\t") | {Hostname: .[0], Stratum: .[1], URL: .[2]}] as $l
-              | "[",
-                (range($l | length) as $i | $l[$i]
-                  | "\t{\n\t\t\"Hostname\": \(.Hostname | tojson),\n\t\t\"Stratum\":  \(.Stratum | tojson),\n\t\t\"URL\":      \(.URL | tojson)\n\t}"
-                    + (if $i < ($l | length) - 1 then "," else "" end)),
-                "]"' > "$work/p2pool_nodes.json"
+          } | jq -Rn '[inputs | split("\t") | {Hostname: .[0], Stratum: .[1], URL: .[2]}]' | layout > "$work/p2pool_nodes.json"
 
-          if cmp -s "$work/p2pool_nodes.json" p2pool_nodes.json; then
-            changed=false
-          else
-            changed=true
-            cp "$work/p2pool_nodes.json" p2pool_nodes.json
+          # p2pool_nodes_v2.json gets the same changes and keeps the nodes only it
+          # lists: p2pool-go nodes, which releases without the payout check must not
+          # see. If it doesn't exist yet, it starts as a copy of p2pool_nodes.json.
+          v2_before=p2pool_nodes_v2.json
+          v2_created=false
+          if [ ! -f "$v2_before" ]; then
+            v2_before=p2pool_nodes.json
+            v2_created=true
           fi
+          jq -n --slurpfile legacy p2pool_nodes.json --slurpfile v2 "$v2_before" --rawfile moved "$work/moved" '
+            [$moved | split("\n")[] | select(length > 0) | split("\t")[1]] as $gone
+            | [$legacy[0][] | .URL | select(IN($gone[]) | not)] as $listed
+            | [$v2[0][] | select(.URL | IN($listed[]) | not)]' > "$work/v2-only.json"
+          jq -n --slurpfile new "$work/p2pool_nodes.json" --slurpfile only "$work/v2-only.json" \
+            '$new[0] + $only[0]' | layout > "$work/p2pool_nodes_v2.json"
+          v2_only=$(jq length "$work/v2-only.json")
+
+          changed=false
+          for list in p2pool_nodes.json p2pool_nodes_v2.json; do
+            if ! cmp -s "$work/$list" "$list"; then
+              changed=true
+              cp "$work/$list" "$list"
+            fi
+          done
 
           {
             echo "The weekly scan with [$SCANNER_REPO](https://github.com/$SCANNER_REPO/tree/$SCANNER_REF) found $(jq length "$scan") public P2Pool nodes."
@@ -234,7 +264,23 @@ jobs:
               echo "None."
             fi
             echo
+            if [ -s "$work/moved" ]; then
+              echo "### Now p2pool-go ($(wc -l < "$work/moved"))"
+              echo
+              echo 'These listed nodes now report `"network": "p2pool-go"`. They leave `p2pool_nodes.json`, which OCM releases without the payout check read, and stay in `p2pool_nodes_v2.json`.'
+              echo
+              echo "| Node | URL |"
+              echo "| --- | --- |"
+              awk -F '\t' '{printf "| %s | %s |\n", $1, $2}' "$work/moved"
+              echo
+            fi
             echo "$(wc -l < "$work/keep") listed nodes stay."
+            echo
+            if $v2_created; then
+              echo 'Creates `p2pool_nodes_v2.json` as a copy of `p2pool_nodes.json`. OCM releases with the payout check read it.'
+            else
+              echo "\`p2pool_nodes_v2.json\` gets the same changes and keeps the $v2_only nodes only it lists."
+            fi
           } > "$RUNNER_TEMP/pr-body.md"
           cat "$RUNNER_TEMP/pr-body.md" >> "$GITHUB_STEP_SUMMARY"
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
@@ -261,7 +307,7 @@ jobs:
         if: steps.report.outputs.changed == 'true' && steps.pr.outputs.edited == 'true'
         run: gh pr comment "$BRANCH" --body-file "$RUNNER_TEMP/pr-body.md"
 
-      - name: Close the pull request if the list is already right
+      - name: Close the pull request if the lists are already right
         if: steps.report.outputs.changed == 'false' && steps.pr.outputs.open == 'true' && steps.pr.outputs.edited != 'true'
         run: gh pr close "$BRANCH" --delete-branch --comment "The latest scan matches $BASE, so these changes are no longer needed."
 
@@ -272,10 +318,12 @@ jobs:
         with:
           branch: ${{ env.BRANCH }}
           base: ${{ env.BASE }}
-          title: Update the P2Pool node list
+          title: Update the P2Pool node lists
           body-path: ${{ runner.temp }}/pr-body.md
-          commit-message: Update the P2Pool node list from the weekly scan
-          add-paths: p2pool_nodes.json
+          commit-message: Update the P2Pool node lists from the weekly scan
+          add-paths: |
+            p2pool_nodes.json
+            p2pool_nodes_v2.json
           sign-commits: true
           delete-branch: true
 
