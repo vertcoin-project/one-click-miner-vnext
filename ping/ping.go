@@ -286,12 +286,13 @@ func CheckFee(jsonPayload map[string]interface{}) bool {
 	if !ok {
 		return false
 	}
-	donationFee, ok := jsonPayload["donation_proportion"].(float64)
+	// fee is a percentage; donation_proportion is a fraction of the
+	// reward (legacy p2pool sends donation_percentage/100).
+	donation, ok := jsonPayload["donation_proportion"].(float64)
 	if !ok {
 		return false
 	}
-	fee += donationFee
-	return fee <= Set.MaxFee
+	return fee+donation*100 <= Set.MaxFee
 }
 
 // To ensure efficiency of the selected p2pool node a limit of miners has been put in place, returns true if the number is equal to Maxminers or below

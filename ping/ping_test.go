@@ -111,3 +111,26 @@ func TestPickPingFailed(t *testing.T) {
 		t.Fatalf("picked %s, want nothing when no node responds", got)
 	}
 }
+
+// fee is a percentage, donation_proportion a fraction (legacy p2pool's
+// web.py: donation_proportion=donation_percentage/100). The limit applies to
+// both together, in percent.
+func TestCheckFeeDonationIsAProportion(t *testing.T) {
+	cases := []struct {
+		fee, donation float64
+		want          bool
+	}{
+		{0.0, 0.01, true},   // p2p-spb.xyz: 1% donation
+		{1.0, 0.0, true},    // a typical 1% node
+		{2.0, 0.0, true},    // exactly the limit
+		{1.5, 0.005, true},  // 1.5% + 0.5% = 2%
+		{1.5, 0.01, false},  // 1.5% + 1% = 2.5%
+		{0.0, 0.025, false}, // 2.5% donation alone
+	}
+	for _, c := range cases {
+		info := map[string]interface{}{"fee": c.fee, "donation_proportion": c.donation}
+		if got := CheckFee(info); got != c.want {
+			t.Errorf("fee %v%% + donation %v: CheckFee = %v, want %v", c.fee, c.donation, got, c.want)
+		}
+	}
+}
